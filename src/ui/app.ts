@@ -1,15 +1,17 @@
 import clockIconUrl from '../assets/ui/clock.svg';
 import heartIconUrl from '../assets/ui/heart.svg';
 import scoreIconUrl from '../assets/ui/score-emblem.svg';
-import { LEVEL_ONE_RULES } from '../data/difficulty.ts';
-import type { GameState } from '../types/game.ts';
+import { getDifficultySettings } from '../data/difficulty.ts';
+import type { BrewResult, Difficulty, GameState } from '../types/game.ts';
 import type { LeaderboardEntry } from '../types/leaderboard.ts';
 import { createCauldron } from './cauldron.ts';
 import {
   createClearLeaderboardDialog,
+  createHelpDialog,
   createGameOverDialog,
   createLeaderboardDialog,
   createPauseDialog,
+  createSettingsDialog,
 } from './dialogs.ts';
 import { createGameControls } from './game-controls.ts';
 import { createParameterBars } from './parameter-bars.ts';
@@ -18,22 +20,33 @@ import { createShelf } from './shelf.ts';
 
 export interface AppHandlers {
   readonly leaderboardEntries: readonly LeaderboardEntry[];
+  readonly leaderboardDifficulty: Difficulty;
   readonly leaderboardDialog: 'closed' | 'open' | 'confirm-clear';
+  readonly menuDialog: 'closed' | 'help' | 'settings';
   readonly leaderboardNotice: string | undefined;
+  readonly brewVisualFeedback: BrewResult | undefined;
   readonly shouldRequestPlayerName: boolean;
+  readonly hasSavedGame: boolean;
   readonly onStartGame: () => void;
+  readonly onContinueGame: () => void;
   readonly onPlayAgain: () => void;
   readonly onOpenLeaderboard: () => void;
+  readonly onSelectLeaderboardDifficulty: (difficulty: Difficulty) => void;
   readonly onCloseLeaderboard: () => void;
   readonly onRequestClearLeaderboard: () => void;
   readonly onCancelClearLeaderboard: () => void;
   readonly onConfirmClearLeaderboard: () => void;
   readonly onSubmitPlayerName: (name: string) => void;
+  readonly onOpenHelp: () => void;
+  readonly onOpenSettings: () => void;
+  readonly onCloseMenuDialog: () => void;
+  readonly onSelectDifficulty: (difficulty: Difficulty) => void;
   readonly onPause: () => void;
   readonly onResume: () => void;
   readonly onExitToMenu: () => void;
   readonly onAddIngredient: (ingredientId: string) => void;
   readonly onBrew: () => void;
+  readonly onPourOut: () => void;
 }
 
 const formatTime = (totalSeconds: number): string => {
@@ -68,15 +81,16 @@ const createTimerHud = (state: GameState): HTMLElement => {
   const timerText = createHudItem('Time', formatTime(state.timeLeft), clockIconUrl);
   const progress = document.createElement('div');
   const fill = document.createElement('span');
-  const progressPercentage = (state.timeLeft / LEVEL_ONE_RULES.startingTimeSeconds) * 100;
+  const rules = getDifficultySettings(state.difficulty);
+  const progressPercentage = (state.timeLeft / rules.startingTimeSeconds) * 100;
 
-  timer.className = 'hud__timer';
+  timer.className = 'hud__plaque hud__timer';
   progress.className = 'hud__timer-progress';
   fill.className = 'hud__timer-fill';
   progress.setAttribute('role', 'progressbar');
   progress.setAttribute('aria-label', 'Remaining time');
   progress.setAttribute('aria-valuemin', '0');
-  progress.setAttribute('aria-valuemax', String(LEVEL_ONE_RULES.startingTimeSeconds));
+  progress.setAttribute('aria-valuemax', String(rules.startingTimeSeconds));
   progress.setAttribute('aria-valuenow', String(state.timeLeft));
   fill.style.setProperty('--timer-progress', `${progressPercentage}%`);
 
@@ -100,27 +114,32 @@ const createHeader = (state: GameState): HTMLElement => {
   const time = createTimerHud(state);
 
   const lives = document.createElement('div');
+  const livesLabel = document.createElement('span');
 
   header.className = 'game-header';
   frame.className = 'game-header__frame';
   hud.className = 'game-header__hud';
-  score.classList.add('hud__score');
+  score.classList.add('hud__plaque', 'hud__score');
   titleGroup.className = 'game-header__title-group';
   title.className = 'game-header__title';
   title.textContent = "Alchemist's Cauldron";
+  livesLabel.textContent = 'Lives';
   titleGroup.append(title);
 
   if (state.status === 'menu') {
-    lives.className = 'hud__lives hud__lives--empty';
-    lives.setAttribute('aria-hidden', 'true');
+    const dormantValue = document.createElement('strong');
+
+    lives.className = 'hud__plaque hud__lives hud__lives--empty';
+    livesLabel.className = 'hud__label';
+    dormantValue.className = 'hud__value hud__value--dormant';
+    dormantValue.textContent = '—';
+    lives.append(livesLabel, dormantValue);
   } else {
-    const livesLabel = document.createElement('span');
     const hearts = document.createElement('span');
 
-    lives.className = 'hud__lives';
+    lives.className = 'hud__plaque hud__lives';
     livesLabel.className = 'visually-hidden';
     hearts.className = 'hud__hearts';
-    livesLabel.textContent = 'Lives';
     hearts.setAttribute('aria-label', `${state.lives} lives remaining`);
 
     for (let life = 0; life < state.lives; life += 1) {
@@ -150,14 +169,19 @@ export const renderApp = (
   const shell = document.createElement('main');
   const board = document.createElement('div');
   const shelf = createShelf(state, handlers.onAddIngredient);
-  const cauldron = createCauldron(state);
+  const cauldron = createCauldron(state, handlers.onAddIngredient, handlers.brewVisualFeedback);
   const recipe = createRecipePanel(state);
   const parameterBars = createParameterBars(state);
   const gameControls = createGameControls(
     state,
     handlers.onStartGame,
+    handlers.onContinueGame,
+    handlers.hasSavedGame,
     handlers.onBrew,
+    handlers.onPourOut,
     handlers.onOpenLeaderboard,
+    handlers.onOpenHelp,
+    handlers.onOpenSettings,
     handlers.onPause,
   );
   const footer = document.createElement('footer');
@@ -176,14 +200,27 @@ export const renderApp = (
     handlers.leaderboardDialog === 'open'
       ? createLeaderboardDialog(
           handlers.leaderboardEntries,
+          handlers.leaderboardDifficulty,
           handlers.leaderboardNotice,
+          handlers.onSelectLeaderboardDifficulty,
           handlers.onCloseLeaderboard,
           handlers.onRequestClearLeaderboard,
+        )
+      : undefined;
+  const helpDialog =
+    handlers.menuDialog === 'help' ? createHelpDialog(handlers.onCloseMenuDialog) : undefined;
+  const settingsDialog =
+    handlers.menuDialog === 'settings'
+      ? createSettingsDialog(
+          state.difficulty,
+          handlers.onSelectDifficulty,
+          handlers.onCloseMenuDialog,
         )
       : undefined;
   const clearConfirmation =
     handlers.leaderboardDialog === 'confirm-clear'
       ? createClearLeaderboardDialog(
+          handlers.leaderboardDifficulty,
           handlers.onConfirmClearLeaderboard,
           handlers.onCancelClearLeaderboard,
         )
@@ -193,10 +230,15 @@ export const renderApp = (
   shell.inert =
     state.status === 'paused' ||
     state.status === 'game-over' ||
-    handlers.leaderboardDialog !== 'closed';
+    handlers.leaderboardDialog !== 'closed' ||
+    handlers.menuDialog !== 'closed';
 
   if (state.status === 'paused') {
     shell.classList.add('game-shell--paused');
+  }
+
+  if (handlers.brewVisualFeedback) {
+    shell.classList.add(`game-shell--brew-${handlers.brewVisualFeedback}`);
   }
   board.className = 'game-board';
   footer.className = 'game-footer';
@@ -210,5 +252,7 @@ export const renderApp = (
     ...(gameOverDialog ? [gameOverDialog] : []),
     ...(leaderboard ? [leaderboard] : []),
     ...(clearConfirmation ? [clearConfirmation] : []),
+    ...(helpDialog ? [helpDialog] : []),
+    ...(settingsDialog ? [settingsDialog] : []),
   );
 };

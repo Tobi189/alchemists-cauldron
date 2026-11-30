@@ -1,15 +1,20 @@
 import './styles/main.scss';
+import { DEFAULT_DIFFICULTY } from './data/difficulty.ts';
+import { INGREDIENTS } from './data/ingredients.ts';
 import { addIngredient } from './logic/add-ingredient.ts';
 import { brewPotion } from './logic/brew-check.ts';
 import { finishGameIfNeeded } from './logic/game-over.ts';
 import { addLeaderboardEntry, isTopTenScore } from './logic/leaderboard.ts';
 import { pauseGame, resumeGame } from './logic/pause.ts';
+import { pourOutCauldron } from './logic/pour-out.ts';
 import { syncTimer } from './logic/timer.ts';
 import { createMenuState, createNewGameState } from './state/game-state.ts';
 import { didClearLeaderboard, didSaveLeaderboard, loadLeaderboard } from './storage/leaderboard.ts';
-import type { GameState } from './types/game.ts';
+import { didClearSavedGame, didSaveGame, loadGame } from './storage/save.ts';
+import type { BrewResult, Difficulty, GameState } from './types/game.ts';
 import type { LeaderboardEntry } from './types/leaderboard.ts';
 import { renderApp } from './ui/app.ts';
+import { getGameShortcut } from './ui/keyboard-shortcuts.ts';
 
 const app = document.querySelector<HTMLDivElement>('#app');
 
@@ -18,17 +23,73 @@ if (!app) {
 }
 
 const startApp = (container: HTMLElement): void => {
-  let gameState: GameState = createMenuState();
-  let leaderboardEntries: readonly LeaderboardEntry[] = loadLeaderboard();
+  let continuableGame: GameState | undefined = loadGame();
+  let gameState: GameState = createMenuState(continuableGame?.difficulty);
+  let leaderboards: Readonly<Record<Difficulty, readonly LeaderboardEntry[]>> = {
+    easy: loadLeaderboard('easy'),
+    medium: loadLeaderboard('medium'),
+    hard: loadLeaderboard('hard'),
+  };
+  let leaderboardDifficulty: Difficulty = DEFAULT_DIFFICULTY;
   let leaderboardDialog: 'closed' | 'open' | 'confirm-clear' = 'closed';
+  let menuDialog: 'closed' | 'help' | 'settings' = 'closed';
   let leaderboardNotice: string | undefined;
   let hasHandledCurrentResult = false;
+  let brewVisualFeedback: BrewResult | undefined;
+
+  const persistCurrentGame = (): void => {
+    if (gameState.status === 'playing' || gameState.status === 'paused') {
+      if (didSaveGame(gameState)) {
+        continuableGame = {
+          ...gameState,
+          status: 'paused',
+          timerEndsAt: undefined,
+          lastBrewResult: undefined,
+          previousCauldronIngredientIds: gameState.cauldronIngredientIds,
+        };
+      } else {
+        didClearSavedGame();
+        continuableGame = undefined;
+      }
+
+      return;
+    }
+
+    if (gameState.status !== 'game-over') {
+      return;
+    }
+
+    didClearSavedGame();
+    continuableGame = undefined;
+  };
 
   const startNewGame = (): void => {
-    gameState = createNewGameState();
+    gameState = createNewGameState(gameState.difficulty);
     leaderboardDialog = 'closed';
+    menuDialog = 'closed';
     leaderboardNotice = undefined;
     hasHandledCurrentResult = false;
+    brewVisualFeedback = undefined;
+    persistCurrentGame();
+    render();
+  };
+
+  const continueSavedGame = (): void => {
+    if (!continuableGame) {
+      return;
+    }
+
+    gameState = {
+      ...continuableGame,
+      status: 'paused',
+      timerEndsAt: undefined,
+    };
+    leaderboardDialog = 'closed';
+    menuDialog = 'closed';
+    leaderboardNotice = undefined;
+    hasHandledCurrentResult = false;
+    brewVisualFeedback = undefined;
+    persistCurrentGame();
     render();
   };
 
@@ -40,22 +101,86 @@ const startApp = (container: HTMLElement): void => {
     }
 
     gameState = nextState;
+    persistCurrentGame();
+    render();
+  };
+
+  const resumeCurrentGame = (): void => {
+    const nextState = resumeGame(gameState);
+
+    if (nextState === gameState) {
+      return;
+    }
+
+    gameState = nextState;
+    persistCurrentGame();
+    render();
+  };
+
+  const addCurrentIngredient = (ingredientId: string): void => {
+    const nextState = finishGameIfNeeded(addIngredient(gameState, ingredientId));
+
+    if (nextState === gameState) {
+      return;
+    }
+
+    gameState = nextState;
+    persistCurrentGame();
+    render();
+  };
+
+  const brewCurrentPotion = (): void => {
+    const nextState = finishGameIfNeeded(brewPotion(gameState));
+
+    if (nextState === gameState) {
+      return;
+    }
+
+    gameState = nextState;
+    brewVisualFeedback = nextState.lastBrewResult;
+    persistCurrentGame();
+    render();
+  };
+
+  const pourOutCurrentCauldron = (): void => {
+    const nextState = finishGameIfNeeded(pourOutCauldron(gameState));
+
+    if (nextState === gameState) {
+      return;
+    }
+
+    gameState = nextState;
+    persistCurrentGame();
     render();
   };
 
   const render = (): void => {
+    const currentLeaderboard = leaderboards[gameState.difficulty];
+
     renderApp(container, gameState, {
-      leaderboardEntries,
+      leaderboardEntries: leaderboards[leaderboardDifficulty],
+      leaderboardDifficulty,
       leaderboardDialog,
+      menuDialog,
       leaderboardNotice,
+      brewVisualFeedback,
       shouldRequestPlayerName:
         gameState.status === 'game-over' &&
         !hasHandledCurrentResult &&
-        isTopTenScore(gameState.score, leaderboardEntries),
+        isTopTenScore(gameState.score, currentLeaderboard),
+      hasSavedGame: continuableGame !== undefined,
       onStartGame: startNewGame,
+      onContinueGame: continueSavedGame,
       onPlayAgain: startNewGame,
       onOpenLeaderboard: () => {
+        leaderboardDifficulty = gameState.difficulty;
         leaderboardDialog = 'open';
+        menuDialog = 'closed';
+        leaderboardNotice = undefined;
+        render();
+      },
+      onSelectLeaderboardDifficulty: (difficulty) => {
+        leaderboardDifficulty = difficulty;
         leaderboardNotice = undefined;
         render();
       },
@@ -73,9 +198,9 @@ const startApp = (container: HTMLElement): void => {
         render();
       },
       onConfirmClearLeaderboard: () => {
-        if (didClearLeaderboard()) {
-          leaderboardEntries = [];
-          leaderboardNotice = 'Leaderboard cleared.';
+        if (didClearLeaderboard(leaderboardDifficulty)) {
+          leaderboards = { ...leaderboards, [leaderboardDifficulty]: [] };
+          leaderboardNotice = `${leaderboardDifficulty} leaderboard cleared.`;
         } else {
           leaderboardNotice = 'The leaderboard could not be cleared in this browser.';
         }
@@ -84,53 +209,61 @@ const startApp = (container: HTMLElement): void => {
         render();
       },
       onSubmitPlayerName: (name) => {
-        leaderboardEntries = addLeaderboardEntry(leaderboardEntries, name, gameState.score);
+        const difficulty = gameState.difficulty;
+        const nextEntries = addLeaderboardEntry(
+          leaderboards[difficulty],
+          name,
+          gameState.score,
+          difficulty,
+        );
+        leaderboards = { ...leaderboards, [difficulty]: nextEntries };
+        leaderboardDifficulty = difficulty;
         hasHandledCurrentResult = true;
-        leaderboardNotice = didSaveLeaderboard(leaderboardEntries)
+        leaderboardNotice = didSaveLeaderboard(difficulty, nextEntries)
           ? 'Your result was added to the Top 10.'
           : 'Your result could not be saved in this browser.';
         leaderboardDialog = 'open';
         render();
       },
-      onPause: pauseCurrentGame,
-      onResume: () => {
-        const nextState = resumeGame(gameState);
-
-        if (nextState === gameState) {
+      onOpenHelp: () => {
+        menuDialog = 'help';
+        render();
+      },
+      onOpenSettings: () => {
+        menuDialog = 'settings';
+        render();
+      },
+      onCloseMenuDialog: () => {
+        menuDialog = 'closed';
+        render();
+      },
+      onSelectDifficulty: (difficulty) => {
+        if (gameState.status !== 'menu') {
           return;
         }
 
-        gameState = nextState;
+        gameState = createMenuState(difficulty);
+        leaderboardDifficulty = difficulty;
         render();
       },
+      onPause: pauseCurrentGame,
+      onResume: resumeCurrentGame,
       onExitToMenu: () => {
-        gameState = createMenuState();
+        gameState = createMenuState(gameState.difficulty);
+        didClearSavedGame();
+        continuableGame = undefined;
         leaderboardDialog = 'closed';
+        menuDialog = 'closed';
         leaderboardNotice = undefined;
         hasHandledCurrentResult = false;
         render();
       },
-      onAddIngredient: (ingredientId) => {
-        const nextState = finishGameIfNeeded(addIngredient(gameState, ingredientId));
-
-        if (nextState === gameState) {
-          return;
-        }
-
-        gameState = nextState;
-        render();
-      },
-      onBrew: () => {
-        const nextState = finishGameIfNeeded(brewPotion(gameState));
-
-        if (nextState === gameState) {
-          return;
-        }
-
-        gameState = nextState;
-        render();
-      },
+      onAddIngredient: addCurrentIngredient,
+      onBrew: brewCurrentPotion,
+      onPourOut: pourOutCurrentCauldron,
     });
+
+    brewVisualFeedback = undefined;
 
     if (gameState.previousCauldronIngredientIds !== gameState.cauldronIngredientIds) {
       gameState = {
@@ -141,6 +274,43 @@ const startApp = (container: HTMLElement): void => {
   };
 
   render();
+
+  document.addEventListener('keydown', (event) => {
+    if (gameState.status !== 'playing') {
+      return;
+    }
+
+    const shortcut = getGameShortcut(event);
+
+    if (!shortcut) {
+      return;
+    }
+
+    event.preventDefault();
+
+    switch (shortcut.type) {
+      case 'add-ingredient': {
+        const ingredient = INGREDIENTS[shortcut.ingredientIndex];
+
+        if (ingredient) {
+          addCurrentIngredient(ingredient.id);
+        }
+        break;
+      }
+      case 'brew': {
+        brewCurrentPotion();
+        break;
+      }
+      case 'pour-out': {
+        pourOutCurrentCauldron();
+        break;
+      }
+      case 'pause': {
+        pauseCurrentGame();
+        break;
+      }
+    }
+  });
 
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
@@ -156,8 +326,14 @@ const startApp = (container: HTMLElement): void => {
     }
 
     gameState = nextState;
+    persistCurrentGame();
     render();
   }, 250);
+
+  globalThis.addEventListener('pagehide', () => {
+    gameState = syncTimer(gameState);
+    persistCurrentGame();
+  });
 };
 
 startApp(app);
